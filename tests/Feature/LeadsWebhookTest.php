@@ -67,5 +67,38 @@ class LeadsWebhookTest extends TestCase
             'titel' => 'Demo aangevraagd (webhook)',
         ]);
     }
-}
 
+    /** @return array{0:string,1:string}[] */
+    public static function statussen(): array
+    {
+        return [
+            'actieve klant' => ['actief', 'actief'],
+            'gepauzeerde klant' => ['gepauzeerd', 'gepauzeerd'],
+            'lopende demo' => ['proefperiode', 'proefperiode'],
+            'geplande demo' => ['demo_gepland', 'demo_gepland'],
+            'verloren lead' => ['verloren', 'demo_aangevraagd'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('statussen')]
+    public function test_repeat_request_does_not_reset_customers(string $status, string $verwacht): void
+    {
+        config()->set('services.leads_webhook.token', 'expected-token');
+        $admin = User::factory()->create(['active' => true, 'role' => 'admin']);
+        $company = \App\Models\GarageCompany::create([
+            'bedrijfsnaam' => 'Garage Vast', 'hoofd_email' => 'info@garagevast.test', 'hoofd_telefoon' => '0201234567', 'plaats' => 'Almere',
+            'bron' => 'telefoon', 'status' => $status, 'demo_aangevraagd_op' => '2026-01-05 10:00:00', 'created_by' => $admin->id,
+        ]);
+
+        $this->withHeader('X-Webhook-Token', 'expected-token')->postJson('/api/leads/webhook', [
+            'bedrijfsnaam' => 'Garage Vast', 'contactnaam' => 'Piet', 'email' => 'info@garagevast.test', 'telefoon' => '0699999999', 'plaats' => 'Elders',
+        ])->assertOk()->assertJson(['garage_company_id' => $company->id]);
+
+        $company->refresh();
+        $this->assertSame($verwacht, $company->status->value);
+        if ($verwacht === $status) {
+            $this->assertSame(['0201234567', 'Almere', 'telefoon', '2026-01-05'], [$company->hoofd_telefoon, $company->plaats, $company->bron->value, $company->demo_aangevraagd_op->toDateString()]);
+        }
+        $this->assertDatabaseHas('activities', ['garage_company_id' => $company->id, 'type' => 'demo']);
+    }
+}

@@ -14,6 +14,14 @@ use Illuminate\Support\Facades\DB;
 
 class LeadIngestor
 {
+    /** In deze statussen verandert een nieuwe aanvraag niets aan de klantgegevens. */
+    private const BESCHERMDE_STATUSSEN = [
+        GarageCompanyStatus::Actief,
+        GarageCompanyStatus::Gepauzeerd,
+        GarageCompanyStatus::Proefperiode,
+        GarageCompanyStatus::DemoGepland,
+    ];
+
     /**
      * @param  array{bedrijfsnaam:string,contactnaam?:string,email:string,telefoon?:string,plaats?:string,bericht?:string,bron?:string}  $data
      */
@@ -44,7 +52,12 @@ class LeadIngestor
                 'demo_aangevraagd_op' => now(),
             ];
 
-            if ($company) {
+            // Een klant of lopende demo mag niet terugvallen naar "Demo aangevraagd" doordat iemand het formulier opnieuw invult.
+            $beschermd = $company !== null && in_array($company->status, self::BESCHERMDE_STATUSSEN, true);
+
+            if ($beschermd) {
+                // Niets wijzigen; de aanvraag komt hieronder wel op de tijdlijn.
+            } elseif ($company) {
                 $company->fill($attributes)->save();
             } else {
                 $company = GarageCompany::create([
@@ -54,7 +67,7 @@ class LeadIngestor
             }
 
             $contactnaam = trim((string) ($data['contactnaam'] ?? ''));
-            if ($contactnaam !== '') {
+            if ($contactnaam !== '' && ! $beschermd) {
                 [$voornaam, $achternaam] = $this->splitName($contactnaam);
 
                 $person = CustomerPerson::query()
@@ -92,7 +105,7 @@ class LeadIngestor
             Activity::create([
                 'garage_company_id' => $company->id,
                 'type' => ActivityType::Demo,
-                'titel' => "Demo aangevraagd ({$kanaal})",
+                'titel' => $beschermd ? "Formulier opnieuw ingevuld ({$kanaal})" : "Demo aangevraagd ({$kanaal})",
                 'inhoud' => $inhoud,
                 'created_by' => $admin->id,
             ]);
