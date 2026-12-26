@@ -4,9 +4,9 @@ return [
     // Zet op true als je admin 2FA toch wilt afdwingen.
     'require_admin_2fa' => (bool) env('CRM_REQUIRE_ADMIN_2FA', false),
 
-    // Automatische taken (php artisan schedule:run). Standaard staat alleen de lead-import aan.
+    // Automatische taken (php artisan schedule:run). Standaard staat alleen de demo-mailreeks aan. Leads komen binnen via de webhook; de oude mailbox-import staat uit.
     'schedule' => [
-        'leads_import' => (bool) env('CRM_SCHEDULE_LEADS_IMPORT', true),
+        'leads_import' => (bool) env('CRM_SCHEDULE_LEADS_IMPORT', false),
         'reminders' => (bool) env('CRM_SCHEDULE_REMINDERS', false),
         'daily_checks' => (bool) env('CRM_SCHEDULE_DAILY_CHECKS', false),
         // Automatische demo-mailreeks (dag 2, 5, 13) via Microsoft Graph.
