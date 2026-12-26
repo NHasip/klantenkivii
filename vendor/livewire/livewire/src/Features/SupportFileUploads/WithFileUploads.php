@@ -6,6 +6,7 @@ use Facades\Livewire\Features\SupportFileUploads\GenerateSignedUploadUrl;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Http\UploadedFile;
 use Livewire\Attributes\Renderless;
+use Livewire\Mechanisms\HandleComponents\HandleComponents;
 
 trait WithFileUploads
 {
@@ -31,6 +32,17 @@ trait WithFileUploads
             $this->cleanupOldUploads();
         }
 
+        // Verify and extract paths from signed references.
+        $tmpPath = collect($tmpPath)->map(function ($signedPath) {
+            $path = TemporaryUploadedFile::extractPathFromSignedPath($signedPath);
+
+            if ($path === false) {
+                abort(403, 'Invalid upload reference.');
+            }
+
+            return $path;
+        })->toArray();
+
         if ($isMultiple) {
             $file = collect($tmpPath)->map(function ($i) {
                 return TemporaryUploadedFile::createFromLivewire($i);
@@ -38,7 +50,7 @@ trait WithFileUploads
             $this->dispatch('upload:finished', name: $name, tmpFilenames: collect($file)->map->getFilename()->toArray())->self();
 
             if ($append) {
-                $existing = $this->getPropertyValue($name);
+                $existing = app(HandleComponents::class)->getFromPath($this, $name);
                 if ($existing instanceof \Illuminate\Support\Collection) {
                     $file = $existing->merge($file);
                 } elseif (is_array($existing)) {
@@ -51,7 +63,7 @@ trait WithFileUploads
 
             // If the property is an array, but the upload ISNT set to "multiple"
             // then APPEND the upload to the array, rather than replacing it.
-            if (is_array($value = $this->getPropertyValue($name))) {
+            if (is_array($value = app(HandleComponents::class)->getFromPath($this, $name))) {
                 $file = array_merge($value, [$file]);
             }
         }
@@ -86,19 +98,25 @@ trait WithFileUploads
 
     function _removeUpload($name, $tmpFilename)
     {
-        $uploads = $this->getPropertyValue($name);
+        $uploads = app(HandleComponents::class)->getFromPath($this, $name);
 
-        if (is_array($uploads) && isset($uploads[0]) && $uploads[0] instanceof TemporaryUploadedFile) {
+        $isCollection = $uploads instanceof \Illuminate\Support\Collection;
+
+        $items = $isCollection ? $uploads->all() : $uploads;
+
+        if (is_array($items) && isset($items[0]) && $items[0] instanceof TemporaryUploadedFile) {
             $this->dispatch('upload:removed', name: $name, tmpFilename: $tmpFilename)->self();
 
-            app('livewire')->updateProperty($this, $name, array_values(array_filter($uploads, function ($upload) use ($tmpFilename) {
+            $filtered = array_values(array_filter($items, function ($upload) use ($tmpFilename) {
                 if ($upload->getFilename() === $tmpFilename) {
                     $upload->delete();
                     return false;
                 }
 
                 return true;
-            })));
+            }));
+
+            app('livewire')->updateProperty($this, $name, $isCollection ? collect($filtered) : $filtered);
         } elseif ($uploads instanceof TemporaryUploadedFile && $uploads->getFilename() === $tmpFilename) {
             $uploads->delete();
 

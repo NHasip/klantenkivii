@@ -4,6 +4,7 @@ namespace Laravel\Fortify\Actions;
 
 use Illuminate\Auth\Events\Failed;
 use Illuminate\Contracts\Auth\StatefulGuard;
+use Illuminate\Support\Timebox;
 use Illuminate\Validation\ValidationException;
 use Laravel\Fortify\Contracts\RedirectsIfTwoFactorAuthenticatable;
 use Laravel\Fortify\Events\TwoFactorAuthenticationChallenged;
@@ -78,28 +79,36 @@ class RedirectIfTwoFactorAuthenticatable implements RedirectsIfTwoFactorAuthenti
     protected function validateCredentials($request)
     {
         if (Fortify::$authenticateUsingCallback) {
-            return tap(call_user_func(Fortify::$authenticateUsingCallback, $request), function ($user) use ($request) {
-                if (! $user) {
-                    $this->fireFailedEvent($request);
+            return (new Timebox)->call(function ($timebox) use ($request) {
+                return tap(call_user_func(Fortify::$authenticateUsingCallback, $request), function ($user) use ($request, $timebox) {
+                    if (! $user) {
+                        $this->fireFailedEvent($request);
 
-                    $this->throwFailedAuthenticationException($request);
-                }
-            });
+                        $this->throwFailedAuthenticationException($request);
+                    }
+
+                    $timebox->returnEarly();
+                });
+            }, config('auth.timebox_duration', 200000));
         }
 
         $provider = $this->guard->getProvider();
 
-        return tap($provider->retrieveByCredentials($request->only(Fortify::username(), 'password')), function ($user) use ($provider, $request) {
-            if (! $user || ! $provider->validateCredentials($user, ['password' => $request->password])) {
-                $this->fireFailedEvent($request, $user);
+        return (new Timebox)->call(function ($timebox) use ($request, $provider) {
+            return tap($provider->retrieveByCredentials($request->only(Fortify::username(), 'password')), function ($user) use ($provider, $request, $timebox) {
+                if (! $user || ! $provider->validateCredentials($user, ['password' => $request->password])) {
+                    $this->fireFailedEvent($request, $user);
 
-                $this->throwFailedAuthenticationException($request);
-            }
+                    $this->throwFailedAuthenticationException($request);
+                }
 
-            if (config('hashing.rehash_on_login', true) && method_exists($provider, 'rehashPasswordIfRequired')) {
-                $provider->rehashPasswordIfRequired($user, ['password' => $request->password]);
-            }
-        });
+                if (config('hashing.rehash_on_login', true)) {
+                    $provider->rehashPasswordIfRequired($user, ['password' => $request->password]);
+                }
+
+                $timebox->returnEarly();
+            });
+        }, config('auth.timebox_duration', 200000));
     }
 
     /**

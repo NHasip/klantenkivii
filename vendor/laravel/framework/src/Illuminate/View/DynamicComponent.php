@@ -2,10 +2,15 @@
 
 namespace Illuminate\View;
 
+use BackedEnum;
 use Illuminate\Container\Container;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
+use Illuminate\View\Compilers\BladeCompiler;
 use Illuminate\View\Compilers\ComponentTagCompiler;
+use InvalidArgumentException;
+
+use function Illuminate\Support\enum_value;
 
 class DynamicComponent extends Component
 {
@@ -31,14 +36,31 @@ class DynamicComponent extends Component
     protected static $componentClasses = [];
 
     /**
+     * The names of the attributes that were bound on the component tag.
+     *
+     * @var array
+     */
+    protected $boundAttributes = [];
+
+    /**
+     * The methods that should be ignored.
+     *
+     * @var array
+     */
+    protected $except = ['withBoundAttributes'];
+
+    /**
      * Create a new component instance.
      *
-     * @param  string  $component
-     * @return void
+     * @param  \BackedEnum|string  $component
      */
-    public function __construct(string $component)
+    public function __construct(BackedEnum|string $component)
     {
-        $this->component = $component;
+        $this->component = (string) enum_value($component);
+
+        if (! preg_match('/^[\w\-:.]+$/', $this->component)) {
+            throw new InvalidArgumentException("Invalid component name [{$this->component}].");
+        }
     }
 
     /**
@@ -60,6 +82,12 @@ EOF;
         return function ($data) use ($template) {
             $bindings = $this->bindings($class = $this->classForComponent());
 
+            foreach ($bindings as $key) {
+                if (! preg_match('/^[\w\-:.]+$/', $key)) {
+                    throw new InvalidArgumentException("Invalid attribute name [{$key}] for component [{$this->component}].");
+                }
+            }
+
             return str_replace(
                 [
                     '{{ component }}',
@@ -80,6 +108,40 @@ EOF;
                 $template
             );
         };
+    }
+
+    /**
+     * Set the names of the attributes that were bound on the component tag.
+     *
+     * @param  array  $attributes
+     * @return $this
+     */
+    public function withBoundAttributes(array $attributes)
+    {
+        $this->boundAttributes = $attributes;
+
+        return $this;
+    }
+
+    /**
+     * Set the extra attributes that the component should make available.
+     *
+     * @param  array  $attributes
+     * @return $this
+     */
+    public function withAttributes(array $attributes)
+    {
+        if ($this->boundAttributes && class_exists($class = $this->classForComponent())) {
+            [$data] = $this->compiler()->partitionDataAndAttributes($class, $attributes);
+
+            foreach ($this->boundAttributes as $key) {
+                if (array_key_exists($key, $attributes) && ! $data->has($key)) {
+                    $attributes[$key] = BladeCompiler::sanitizeComponentAttribute($attributes[$key]);
+                }
+            }
+        }
+
+        return parent::withAttributes($attributes);
     }
 
     /**
@@ -121,7 +183,12 @@ EOF;
     protected function compileSlots(array $slots)
     {
         return (new Collection($slots))
-            ->map(fn ($slot, $name) => $name === '__default' ? null : '<x-slot name="'.$name.'" '.((string) $slot->attributes).'>{{ $'.$name.' }}</x-slot>')
+            ->each(function ($slot, $name) {
+                if (! preg_match('/^[a-zA-Z_]\w*$/', $name)) {
+                    throw new InvalidArgumentException("Invalid slot name [{$name}] for component [{$this->component}].");
+                }
+            })
+            ->map(fn ($slot, $name) => $name === '__default' ? null : '<x-slot name="'.$name.'" :attributes="$'.$name.'->attributes">{{ $'.$name.' }}</x-slot>')
             ->filter()
             ->implode(PHP_EOL);
     }
@@ -149,7 +216,7 @@ EOF;
      */
     protected function bindings(string $class)
     {
-        [$data, $attributes] = $this->compiler()->partitionDataAndAttributes($class, $this->attributes->getAttributes());
+        [$data] = $this->compiler()->partitionDataAndAttributes($class, $this->attributes->getAttributes());
 
         return array_keys($data->all());
     }

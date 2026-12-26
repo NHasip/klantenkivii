@@ -80,12 +80,14 @@ trait InteractsWithInput
     /**
      * Get all of the input and files for the request.
      *
-     * @param  array|mixed|null  $keys
+     * @param  mixed  $keys
      * @return array
      */
     public function all($keys = null)
     {
-        $input = array_replace_recursive($this->input(), $this->allFiles());
+        $input = $this->input();
+
+        $input = $this->mergeFilesWithInput($input, $this->allFiles());
 
         if (! $keys) {
             return $input;
@@ -98,6 +100,73 @@ trait InteractsWithInput
         }
 
         return $results;
+    }
+
+    /**
+     * Recursively merge files into input, keeping non-empty input values
+     * but allowing empty input values to be replaced by files.
+     *
+     * @param  array  $input
+     * @param  array  $files
+     * @return array
+     */
+    protected function mergeFilesWithInput($input, $files)
+    {
+        foreach ($files as $key => $value) {
+            if (isset($input[$key])) {
+                $inputValue = $input[$key];
+                // If input value is blank (empty, null, etc.),
+                // let the file win. Otherwise keep the input value.
+                if (blank($inputValue)) {
+                    $input[$key] = $value;
+                } elseif (is_array($inputValue) && is_array($value)) {
+                    // Recursively merge nested arrays
+                    $input[$key] = $this->mergeFilesWithInput($inputValue, $value);
+                }
+            } else {
+                $input[$key] = $value;
+            }
+        }
+
+        return $input;
+    }
+
+    /**
+     * Get the keys of non-empty input values that shadow uploaded files.
+     *
+     * Because input takes precedence over files with the same key, the data
+     * being validated would not contain the files returned by "file()".
+     *
+     * @return list<string>
+     */
+    public function inputFileCollisions()
+    {
+        return $this->findInputFileCollisions($this->input(), $this->allFiles());
+    }
+
+    /**
+     * Recursively find non-empty input values that shadow uploaded files.
+     *
+     * @param  array  $input
+     * @param  array  $files
+     * @param  string  $prefix
+     * @return list<string>
+     */
+    protected function findInputFileCollisions($input, $files, $prefix = '')
+    {
+        $collisions = [];
+
+        foreach ($files as $key => $value) {
+            if (! isset($input[$key]) || blank($input[$key]) || blank(array_filter(Arr::flatten(Arr::wrap($value))))) {
+                continue;
+            }
+
+            $collisions = is_array($input[$key]) && is_array($value)
+                ? [...$collisions, ...$this->findInputFileCollisions($input[$key], $value, $prefix.$key.'.')]
+                : [...$collisions, $prefix.$key];
+        }
+
+        return $collisions;
     }
 
     /**
@@ -118,11 +187,14 @@ trait InteractsWithInput
      * Retrieve input from the request as a Fluent object instance.
      *
      * @param  array|string|null  $key
+     * @param  array  $default
      * @return \Illuminate\Support\Fluent
      */
-    public function fluent($key = null)
+    public function fluent($key = null, array $default = [])
     {
-        return new Fluent(is_array($key) ? $this->only($key) : $this->input($key));
+        $value = is_array($key) ? $this->only($key) : $this->input($key);
+
+        return new Fluent($value ?? $default);
     }
 
     /**
@@ -175,7 +247,7 @@ trait InteractsWithInput
     /**
      * Get an array of all of the files on the request.
      *
-     * @return array
+     * @return array<string, \Illuminate\Http\UploadedFile|\Illuminate\Http\UploadedFile[]>
      */
     public function allFiles()
     {
@@ -187,8 +259,8 @@ trait InteractsWithInput
     /**
      * Convert the given array of Symfony UploadedFiles to custom Laravel UploadedFiles.
      *
-     * @param  array  $files
-     * @return array
+     * @param  array<string, \Symfony\Component\HttpFoundation\File\UploadedFile|\Symfony\Component\HttpFoundation\File\UploadedFile[]>  $files
+     * @return array<string, \Illuminate\Http\UploadedFile|\Illuminate\Http\UploadedFile[]>
      */
     protected function convertUploadedFiles(array $files)
     {
@@ -198,8 +270,8 @@ trait InteractsWithInput
             }
 
             return is_array($file)
-                        ? $this->convertUploadedFiles($file)
-                        : UploadedFile::createFromBase($file);
+                ? $this->convertUploadedFiles($file)
+                : UploadedFile::createFromBase($file);
         }, $files);
     }
 
@@ -240,7 +312,7 @@ trait InteractsWithInput
      *
      * @param  string|null  $key
      * @param  mixed  $default
-     * @return \Illuminate\Http\UploadedFile|\Illuminate\Http\UploadedFile[]|array|null
+     * @return ($key is null ? array<string, \Illuminate\Http\UploadedFile|\Illuminate\Http\UploadedFile[]> : \Illuminate\Http\UploadedFile|\Illuminate\Http\UploadedFile[]|null)
      */
     public function file($key = null, $default = null)
     {
@@ -250,7 +322,7 @@ trait InteractsWithInput
     /**
      * Retrieve data from the instance.
      *
-     * @param  string  $key
+     * @param  string|null  $key
      * @param  mixed  $default
      * @return mixed
      */

@@ -13,11 +13,12 @@ declare(strict_types=1);
 
 namespace League\Uri;
 
-use Closure;
+use BackedEnum;
 use Deprecated;
 use finfo;
 use League\Uri\Contracts\Conditionable;
 use League\Uri\Contracts\FragmentDirective;
+use League\Uri\Contracts\Transformable;
 use League\Uri\Contracts\UriComponentInterface;
 use League\Uri\Contracts\UriException;
 use League\Uri\Contracts\UriInterface;
@@ -37,6 +38,7 @@ use Throwable;
 use TypeError;
 use Uri\Rfc3986\Uri as Rfc3986Uri;
 use Uri\WhatWg\Url as WhatWgUrl;
+use WeakMap;
 
 use function array_filter;
 use function array_key_last;
@@ -94,7 +96,7 @@ use const FILTER_VALIDATE_IP;
  * @phpstan-import-type ComponentMap from UriString
  * @phpstan-import-type InputComponentMap from UriString
  */
-final class Uri implements Conditionable, UriInterface
+final class Uri implements Conditionable, UriInterface, Transformable
 {
     /**
      * RFC3986 invalid characters.
@@ -156,11 +158,37 @@ final class Uri implements Conditionable, UriInterface
     private const MAXIMUM_CACHED_ITEMS = 100;
 
     /**
+     * Frequently used hosts mapped to their origin serialization.
+     *
+     * These hosts are already ASCII, so their unicode form is the host itself,
+     * and their origin form is known without running the IPv4, IPv6 and IDNA
+     * converters.
+     *
+     * @var array<string, string>
+     */
+    private const KNOWN_HOSTS = [
+        'localhost' => 'localhost',
+        '127.0.0.1' => '127.0.0.1',
+        '[::1]' => '[::1]',
+        '[0:0:0:0:0:0:0:1]' => '[::1]',
+        '[0000:0000:0000:0000:0000:0000:0000:0001]' => '[::1]',
+    ];
+
+    /**
      * All ASCII letters sorted by typical frequency of occurrence.
      *
      * @var string
      */
     private const ASCII = "\x20\x65\x69\x61\x73\x6E\x74\x72\x6F\x6C\x75\x64\x5D\x5B\x63\x6D\x70\x27\x0A\x67\x7C\x68\x76\x2E\x66\x62\x2C\x3A\x3D\x2D\x71\x31\x30\x43\x32\x2A\x79\x78\x29\x28\x4C\x39\x41\x53\x2F\x50\x22\x45\x6A\x4D\x49\x6B\x33\x3E\x35\x54\x3C\x44\x34\x7D\x42\x7B\x38\x46\x77\x52\x36\x37\x55\x47\x4E\x3B\x4A\x7A\x56\x23\x48\x4F\x57\x5F\x26\x21\x4B\x3F\x58\x51\x25\x59\x5C\x09\x5A\x2B\x7E\x5E\x24\x40\x60\x7F\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0B\x0C\x0D\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F";
+
+    /**
+     * Lazily computed origins, kept outside the instance state so that
+     * loose comparison and serialization do not depend on call history.
+     * A null origin is stored as false.
+     *
+     * @var WeakMap<self, string|false>|null
+     */
+    private static ?WeakMap $origins = null;
 
     private readonly ?string $scheme;
     private readonly ?string $user;
@@ -174,7 +202,6 @@ final class Uri implements Conditionable, UriInterface
     private readonly ?string $fragment;
     private readonly string $uriAsciiString;
     private readonly string $uriUnicodeString;
-    private readonly ?string $origin;
 
     private function __construct(
         ?string $scheme,
@@ -205,7 +232,6 @@ final class Uri implements Conditionable, UriInterface
         $this->uriAsciiString = UriString::buildUri($this->scheme, $this->authority, $this->path, $this->query, $this->fragment);
         $this->assertValidRfc3986Uri();
         $this->assertValidState();
-        $this->origin = $this->setOrigin();
         $host = $this->getUnicodeHost();
         $this->uriUnicodeString = $host === $this->host
             ? $this->uriAsciiString
@@ -253,7 +279,13 @@ final class Uri implements Conditionable, UriInterface
      */
     private function formatHost(?string $host): ?string
     {
-        return HostRecord::from($host)->toAscii();
+        if (null === $host) {
+            return null;
+        }
+
+        $formattedHost = HostRecord::from($host);
+
+        return str_contains($host, '%') ? $formattedHost->percentEncoded() : $formattedHost->toAscii();
     }
 
     /**
@@ -261,8 +293,14 @@ final class Uri implements Conditionable, UriInterface
      *
      * @throws SyntaxError
      */
-    private function formatPort(?int $port = null): ?int
+    private function formatPort(BackedEnum|int|null $port = null): ?int
     {
+        if ($port instanceof BackedEnum) {
+            $port = (string) $port->value;
+            1 === preg_match('/^\d+$/', $port) || throw new SyntaxError('The port `'.$port.'` is invalid.');
+            $port = (int) $port;
+        }
+
         $defaultPort = null !== $this->scheme
             ? UriScheme::tryFrom($this->scheme)?->port()
             : null;
@@ -289,7 +327,7 @@ final class Uri implements Conditionable, UriInterface
     /**
      * Create a new instance from a string.
      */
-    public static function new(Rfc3986Uri|WhatWgUrl|Urn|Stringable|string $uri = ''): self
+    public static function new(Rfc3986Uri|WhatWgUrl|Urn|BackedEnum|Stringable|string $uri = ''): self
     {
         if ($uri instanceof Rfc3986Uri) {
             return new self(
@@ -317,6 +355,10 @@ final class Uri implements Conditionable, UriInterface
             );
         }
 
+        if ($uri instanceof BackedEnum) {
+            $uri = $uri->value;
+        }
+
         $uri = (string) $uri;
         trim($uri) === $uri || throw new SyntaxError(sprintf('The uri `%s` contains invalid characters', $uri));
 
@@ -328,7 +370,7 @@ final class Uri implements Conditionable, UriInterface
      *
      * The returned URI must be absolute if a base URI is provided
      */
-    public static function parse(Rfc3986Uri|WhatWgUrl|Urn|Stringable|string $uri, Rfc3986Uri|WhatWgUrl|Urn|Stringable|string|null $baseUri = null): ?self
+    public static function parse(Rfc3986Uri|WhatWgUrl|Urn|BackedEnum|Stringable|string $uri, Rfc3986Uri|WhatWgUrl|Urn|BackedEnum|Stringable|string|null $baseUri = null): ?self
     {
         try {
             if (null === $baseUri) {
@@ -363,7 +405,7 @@ final class Uri implements Conditionable, UriInterface
      * @throws TemplateCanNotBeExpanded if the variables are invalid or missing
      * @throws UriException if the resulting expansion cannot be converted to a UriInterface instance
      */
-    public static function fromTemplate(UriTemplate|Stringable|string $template, iterable $variables = []): self
+    public static function fromTemplate(BackedEnum|UriTemplate|Stringable|string $template, iterable $variables = []): self
     {
         return match (true) {
             $template instanceof UriTemplate => self::new($template->expand($variables)),
@@ -416,7 +458,9 @@ final class Uri implements Conditionable, UriInterface
         $finfo = new finfo(FILEINFO_MIME_TYPE);
         $bufferSize = 8192;
 
-        /** @var Closure(SplFileobject): array{0:string, 1:string} $fromFileObject */
+        /**
+         * @return array{0: string, 1: string}
+         */
         $fromFileObject = function (SplFileObject $path) use ($finfo, $bufferSize): array {
             $raw = $path->fread($bufferSize);
             false !== $raw || throw new SyntaxError('The file `'.$path.'` does not exist or is not readable.');
@@ -429,7 +473,10 @@ final class Uri implements Conditionable, UriInterface
             return [$mimetype, $raw];
         };
 
-        /** @var Closure(resource): array{0:string, 1:string} $fromResource */
+        /**
+         * @param resource $stream
+         * @return array{0: string, 1: string}
+         */
         $fromResource = function ($stream) use ($finfo, $path, $bufferSize): array {
             set_error_handler(fn (int $errno, string $errstr, string $errfile, int $errline) => true);
             $raw = fread($stream, $bufferSize);
@@ -444,7 +491,10 @@ final class Uri implements Conditionable, UriInterface
             return [$mimetype, $raw];
         };
 
-        /** @var Closure(Stringable|string, resource|null): array{0:string, 1:string} $fromPath */
+        /**
+         * @param resource|null $context
+         * @return array{0: string, 1: string}
+         */
         $fromPath = function (Stringable|string $path, $context) use ($finfo): array {
             $path = (string) $path;
             set_error_handler(fn (int $errno, string $errstr, string $errfile, int $errline) => true);
@@ -476,7 +526,7 @@ final class Uri implements Conditionable, UriInterface
      *
      * @throws SyntaxError If the parameter syntax is invalid
      */
-    public static function fromData(Stringable|string $data, string $mimetype = '', string $parameters = ''): self
+    public static function fromData(BackedEnum|Stringable|string $data, string $mimetype = '', string $parameters = ''): self
     {
         static $regexpMimetype = ',^\w+/[-.\w]+(?:\+[-.\w]+)?$,';
 
@@ -485,6 +535,10 @@ final class Uri implements Conditionable, UriInterface
             1 === preg_match($regexpMimetype, $mimetype) =>  $mimetype,
             default => throw new SyntaxError('Invalid mimeType, `'.$mimetype.'`.'),
         };
+
+        if ($data instanceof BackedEnum) {
+            $data = $data->value;
+        }
 
         $data = (string) $data;
         if ('' === $parameters) {
@@ -516,8 +570,12 @@ final class Uri implements Conditionable, UriInterface
     /**
      * Create a new instance from a Unix path string.
      */
-    public static function fromUnixPath(Stringable|string $path): self
+    public static function fromUnixPath(BackedEnum|Stringable|string $path): self
     {
+        if ($path instanceof BackedEnum) {
+            $path = $path->value;
+        }
+
         $path = implode('/', array_map(rawurlencode(...), explode('/', (string) $path)));
 
         return Uri::fromComponents(match (true) {
@@ -529,8 +587,12 @@ final class Uri implements Conditionable, UriInterface
     /**
      * Create a new instance from a local Windows path string.
      */
-    public static function fromWindowsPath(Stringable|string $path): self
+    public static function fromWindowsPath(BackedEnum|Stringable|string $path): self
     {
+        if ($path instanceof BackedEnum) {
+            $path = $path->value;
+        }
+
         $root = '';
         $path = (string) $path;
         if (1 === preg_match(self::REGEXP_WINDOW_PATH, $path, $matches)) {
@@ -560,8 +622,12 @@ final class Uri implements Conditionable, UriInterface
      *
      * @see https://datatracker.ietf.org/doc/html/rfc8089
      */
-    public static function fromRfc8089(Stringable|string $uri): static
+    public static function fromRfc8089(BackedEnum|Stringable|string $uri): static
     {
+        if ($uri instanceof BackedEnum) {
+            $uri = $uri->value;
+        }
+
         $fileUri = self::new((string) preg_replace(',^(file:/)([^/].*)$,i', 'file:///$2', (string) $uri));
         $scheme = $fileUri->getScheme();
 
@@ -665,7 +731,7 @@ final class Uri implements Conditionable, UriInterface
     {
         $server += ['IIS_WasUrlRewritten' => null, 'UNENCODED_URL' => '', 'PHP_SELF' => '', 'QUERY_STRING' => null];
         if ('1' === $server['IIS_WasUrlRewritten'] && '' !== $server['UNENCODED_URL']) {
-            return explode('?', $server['UNENCODED_URL'], 2) + [1 => null];
+            return array_values(explode('?', $server['UNENCODED_URL'], 2) + [1 => null]);
         }
 
         if (isset($server['REQUEST_URI'])) {
@@ -725,7 +791,7 @@ final class Uri implements Conditionable, UriInterface
      */
     private static function formatDataPath(string $path): string
     {
-        if ('' == $path) {
+        if ('' === $path) {
             return 'text/plain;charset=us-ascii,';
         }
 
@@ -766,7 +832,10 @@ final class Uri implements Conditionable, UriInterface
             $parameters = substr($parameters, 0, - strlen($matches[0]));
         }
 
-        $res = array_filter(array_filter(explode(';', $parameters), self::validateParameter(...)));
+        $res = array_filter(
+            array_filter(explode(';', $parameters), self::validateParameter(...)),
+            static fn (string $v): bool => '' !== $v,
+        );
         [] === $res || throw new SyntaxError('The path parameters `'.$parameters.'` is invalid.');
         if (!$isBinary) {
             return;
@@ -785,7 +854,7 @@ final class Uri implements Conditionable, UriInterface
     {
         $properties = explode('=', $parameter);
 
-        return 2 != count($properties) || 'base64' === strtolower($properties[0]);
+        return 2 !== count($properties) || 'base64' === strtolower($properties[0]);
     }
 
     /**
@@ -980,7 +1049,9 @@ final class Uri implements Conditionable, UriInterface
 
                 $host = $this->host;
                 $converted = $host;
-                if (null !== $converted) {
+                if (null !== $host && isset(self::KNOWN_HOSTS[$host])) {
+                    $converted = self::KNOWN_HOSTS[$host];
+                } elseif (null !== $converted) {
                     try {
                         $converted = IPv4Converter::fromEnvironment()->toDecimal($host);
                     } catch (MissingFeature) {
@@ -997,13 +1068,12 @@ final class Uri implements Conditionable, UriInterface
                     }
                 }
 
-                return $this
-                    ->withFragment(null)
-                    ->withQuery(null)
-                    ->withPath('')
-                    ->withUserInfo(null)
-                    ->withHost($converted)
-                    ->toString();
+                $authority = UriString::buildAuthority([
+                    'host' => $this->formatHost($converted),
+                    'port' => $this->port,
+                ]);
+
+                return UriString::buildUri($this->scheme, $authority, '');
             }
 
             $components = UriString::parse($this->path);
@@ -1012,7 +1082,7 @@ final class Uri implements Conditionable, UriInterface
                 return null;
             }
 
-            return self::fromComponents($components)->origin;
+            return self::fromComponents($components)->getOrigin();
         } catch (UriException) {
             return null;
         }
@@ -1037,7 +1107,7 @@ final class Uri implements Conditionable, UriInterface
             && null === $this->port
             && null === $this->query
             && null === $this->fragment
-            && !('' != $this->scheme && null === $this->host);
+            && !('' !== $this->scheme && null !== $this->scheme && null === $this->host);
     }
 
     /**
@@ -1213,7 +1283,7 @@ final class Uri implements Conditionable, UriInterface
         null !== $document || throw new RuntimeException('Unable to extract the document part from the URI path.');
 
         $data = match (true) {
-            str_ends_with((string) $mediaType, ';base64') => (string) base64_decode($document, true),
+            str_ends_with($mediaType, ';base64') => (string) base64_decode($document, true),
             default => rawurldecode($document),
         };
 
@@ -1300,8 +1370,8 @@ final class Uri implements Conditionable, UriInterface
 
     public function getUnicodeHost(): ?string
     {
-        if (null === $this->host) {
-            return null;
+        if (null === $this->host || isset(self::KNOWN_HOSTS[$this->host])) {
+            return $this->host;
         }
 
         $host = IdnaConverter::toUnicode($this->host)->domain();
@@ -1364,7 +1434,10 @@ final class Uri implements Conditionable, UriInterface
 
     public function getOrigin(): ?string
     {
-        return $this->origin;
+        self::$origins ??= new WeakMap();
+        $origin = self::$origins[$this] ??= ($this->setOrigin() ?? false);
+
+        return false === $origin ? null : $origin;
     }
 
     public function when(callable|bool $condition, callable $onSuccess, ?callable $onFail = null): static
@@ -1380,7 +1453,12 @@ final class Uri implements Conditionable, UriInterface
         } ?? $this;
     }
 
-    public function withScheme(Stringable|string|null $scheme): static
+    public function transform(callable $callback): static
+    {
+        return $callback($this);
+    }
+
+    public function withScheme(BackedEnum|Stringable|string|null $scheme): static
     {
         $scheme = $this->formatScheme($this->filterString($scheme));
 
@@ -1395,10 +1473,12 @@ final class Uri implements Conditionable, UriInterface
      *
      * @throws SyntaxError if the submitted data cannot be converted to string
      */
-    private function filterString(Stringable|string|null $str): ?string
+    private function filterString(BackedEnum|Stringable|string|null $str): ?string
     {
         $str = match (true) {
+            $str instanceof FragmentDirective => $str->toFragmentValue(),
             $str instanceof UriComponentInterface => $str->value(),
+            $str instanceof BackedEnum => (string) $str->value,
             null === $str => null,
             default => (string) $str,
         };
@@ -1411,8 +1491,8 @@ final class Uri implements Conditionable, UriInterface
     }
 
     public function withUserInfo(
-        Stringable|string|null $user,
-        #[SensitiveParameter] Stringable|string|null $password = null
+        BackedEnum|Stringable|string|null $user,
+        #[SensitiveParameter] BackedEnum|Stringable|string|null $password = null
     ): static {
         $user = Encoder::encodeUser($this->filterString($user));
         $pass = Encoder::encodePassword($this->filterString($password));
@@ -1427,17 +1507,17 @@ final class Uri implements Conditionable, UriInterface
         };
     }
 
-    public function withUsername(Stringable|string|null $user): static
+    public function withUsername(BackedEnum|Stringable|string|null $user): static
     {
         return $this->withUserInfo($user, $this->pass);
     }
 
-    public function withPassword(#[SensitiveParameter] Stringable|string|null $password): static
+    public function withPassword(#[SensitiveParameter] BackedEnum|Stringable|string|null $password): static
     {
         return $this->withUserInfo($this->user, $password);
     }
 
-    public function withHost(Stringable|string|null $host): static
+    public function withHost(BackedEnum|Stringable|string|null $host): static
     {
         $host = $this->formatHost($this->filterString($host));
 
@@ -1447,7 +1527,7 @@ final class Uri implements Conditionable, UriInterface
         };
     }
 
-    public function withPort(int|null $port): static
+    public function withPort(BackedEnum|int|null $port): static
     {
         $port = $this->formatPort($port);
 
@@ -1457,11 +1537,9 @@ final class Uri implements Conditionable, UriInterface
         };
     }
 
-    public function withPath(Stringable|string $path): static
+    public function withPath(BackedEnum|Stringable|string $path): static
     {
-        $path = $this->formatPath(
-            $this->filterString($path) ?? throw new SyntaxError('The path component cannot be null.')
-        );
+        $path = $this->formatPath($this->filterString($path) ?? throw new SyntaxError('The path component cannot be null.'));
 
         return match ($path) {
             $this->path => $this,
@@ -1469,7 +1547,7 @@ final class Uri implements Conditionable, UriInterface
         };
     }
 
-    public function withQuery(Stringable|string|null $query): static
+    public function withQuery(BackedEnum|Stringable|string|null $query): static
     {
         $query = Encoder::encodeQueryOrFragment($this->filterString($query));
 
@@ -1479,12 +1557,8 @@ final class Uri implements Conditionable, UriInterface
         };
     }
 
-    public function withFragment(Stringable|string|null $fragment): static
+    public function withFragment(BackedEnum|Stringable|string|null $fragment): static
     {
-        if ($fragment instanceof FragmentDirective) {
-            $fragment = ':~:'.$fragment->toString();
-        }
-
         $fragment = Encoder::encodeQueryOrFragment($this->filterString($fragment));
 
         return match ($fragment) {
@@ -1522,16 +1596,17 @@ final class Uri implements Conditionable, UriInterface
      */
     public function isCrossOrigin(Rfc3986Uri|WhatWgUrl|Urn|Stringable|string $uri): bool
     {
-        if (null === $this->origin) {
+        $origin = $this->getOrigin();
+        if (null === $origin) {
             return true;
         }
 
         $uri = self::tryNew($uri);
-        if (null === $uri || null === ($origin = $uri->getOrigin())) {
+        if (null === $uri || null === ($otherOrigin = $uri->getOrigin())) {
             return true;
         }
 
-        return $this->origin !== $origin;
+        return $origin !== $otherOrigin;
     }
 
     public function isSameOrigin(Rfc3986Uri|WhatWgUrl|Urn|Stringable|string $uri): bool
@@ -1640,13 +1715,14 @@ final class Uri implements Conditionable, UriInterface
      * This method MUST be transparent when dealing with errors and exceptions.
      * It MUST not alter or silence them apart from validating its own parameters.
      */
-    public function resolve(Rfc3986Uri|WhatWgUrl|UriInterface|Stringable|Urn|string $uri): static
+    public function resolve(Rfc3986Uri|WhatWgUrl|UriInterface|Stringable|Urn|BackedEnum|string $uri): static
     {
         return self::new(UriString::resolve(
             match (true) {
                 $uri instanceof UriInterface,
                 $uri instanceof Rfc3986Uri => $uri->toString(),
                 $uri instanceof WhatWgUrl => $uri->toAsciiString(),
+                $uri instanceof BackedEnum => (string) $uri->value,
                 default => $uri,
             },
             $this->toString()
@@ -1662,7 +1738,7 @@ final class Uri implements Conditionable, UriInterface
      * This method MUST be transparent when dealing with error and exceptions.
      * It MUST not alter of silence them apart from validating its own parameters.
      */
-    public function relativize(Rfc3986Uri|WhatWgUrl|UriInterface|Stringable|Urn|string $uri): static
+    public function relativize(Rfc3986Uri|WhatWgUrl|UriInterface|Stringable|Urn|BackedEnum|string $uri): static
     {
         $uri = self::new($uri);
 
@@ -1696,8 +1772,12 @@ final class Uri implements Conditionable, UriInterface
     private static function formatPathWithEmptyBaseQuery(string $path): string
     {
         $targetSegments = self::getSegments($path);
-        $basename = $targetSegments[array_key_last($targetSegments)];
+        $lastOffset = array_key_last($targetSegments);
+        if (null === $lastOffset) {
+            return './';
+        }
 
+        $basename = $targetSegments[$lastOffset];
         return '' === $basename ? './' : $basename;
     }
 
@@ -1781,23 +1861,18 @@ final class Uri implements Conditionable, UriInterface
     #[Deprecated(message:'use League\Uri\Uri::parse() instead', since:'league/uri:7.6.0')]
     public static function fromBaseUri(WhatWgUrl|Rfc3986Uri|Stringable|string $uri, WhatWgUrl|Rfc3986Uri|Stringable|string|null $baseUri = null): self
     {
-        if ($uri instanceof Rfc3986Uri) {
-            $uri = $uri->toRawString();
-        }
+        $formatter = fn (WhatWgUrl|Rfc3986Uri|Stringable|string $uri): string => match (true) {
+            $uri instanceof Rfc3986Uri => $uri->toRawString(),
+            $uri instanceof WhatWgUrl => $uri->toAsciiString(),
+            default => str_replace(' ', '%20', (string) $uri),
+        };
 
-        if ($uri instanceof WhatWgUrl) {
-            $uri = $uri->toAsciiString();
-        }
-
-        if ($baseUri instanceof Rfc3986Uri) {
-            $baseUri = $baseUri->toRawString();
-        }
-
-        if ($baseUri instanceof WhatWgUrl) {
-            $baseUri = $baseUri->toAsciiString();
-        }
-
-        return self::new(UriString::resolve($uri, $baseUri));
+        return self::new(
+            UriString::resolve(
+                uri: $formatter($uri),
+                baseUri: null !== $baseUri ? $formatter($baseUri) : $baseUri
+            )
+        );
     }
 
     /**

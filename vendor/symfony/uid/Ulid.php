@@ -40,7 +40,7 @@ class Ulid extends AbstractUid implements TimeBasedUidInterface
             if (self::MAX === $this->uid) {
                 $this->uid = self::MAX;
             } elseif (!self::isValid($ulid)) {
-                throw new InvalidArgumentException(\sprintf('Invalid ULID: "%s".', $ulid));
+                throw new InvalidArgumentException('Invalid ULID.');
             }
         }
     }
@@ -161,6 +161,10 @@ class Ulid extends AbstractUid implements TimeBasedUidInterface
 
         if ($time > self::$time || (null !== $mtime && $time !== self::$time)) {
             randomize:
+            if ($time > '281474976710655') {
+                throw new InvalidArgumentException('The timestamp must fit in 48 bits.');
+            }
+
             $r = unpack('n*', random_bytes(10));
             $r[1] |= ($r[5] <<= 4) & 0xF0000;
             $r[2] |= ($r[5] <<= 4) & 0xF0000;

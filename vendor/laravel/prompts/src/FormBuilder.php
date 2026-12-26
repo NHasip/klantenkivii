@@ -3,6 +3,7 @@
 namespace Laravel\Prompts;
 
 use Closure;
+use DateTimeInterface;
 use Illuminate\Support\Collection;
 use Laravel\Prompts\Exceptions\FormRevertedException;
 
@@ -11,7 +12,7 @@ class FormBuilder
     /**
      * Each step that should be executed.
      *
-     * @var array<int, \Laravel\Prompts\FormStep>
+     * @var array<int, FormStep>
      */
     protected array $steps = [];
 
@@ -179,9 +180,30 @@ class FormBuilder
     }
 
     /**
+     * Prompt the user for a date.
+     */
+    public function datepicker(string $label, DateTimeInterface|string|null $default = null, DateTimeInterface|string|null $min = null, DateTimeInterface|string|null $max = null, bool|string $required = false, mixed $validate = null, ?string $hint = null, ?Closure $transform = null, ?string $name = null): self
+    {
+        return $this->runPrompt(datepicker(...), get_defined_vars());
+    }
+
+    /**
+     * Prompt the user for a date and time.
+     */
+    public function datetimepicker(string $label, DateTimeInterface|string|null $default = null, DateTimeInterface|string|null $min = null, DateTimeInterface|string|null $max = null, bool|string $required = false, mixed $validate = null, ?string $hint = null, ?Closure $transform = null, bool $withSeconds = false, ?string $name = null, bool $use12Hours = false): self
+    {
+        return $this->runPrompt(datetimepicker(...), get_defined_vars());
+    }
+
+    public function timepicker(string $label, DateTimeInterface|string|null $default = null, DateTimeInterface|string|null $min = null, DateTimeInterface|string|null $max = null, bool|string $required = false, mixed $validate = null, ?string $hint = null, ?Closure $transform = null, bool $withSeconds = false, ?string $name = null, bool $use12Hours = false): self
+    {
+        return $this->runPrompt(timepicker(...), get_defined_vars());
+    }
+
+    /**
      * Render a spinner while the given callback is executing.
      *
-     * @param  \Closure(): mixed  $callback
+     * @param  Closure(): mixed  $callback
      */
     public function spin(Closure $callback, string $message = '', ?string $name = null): self
     {
